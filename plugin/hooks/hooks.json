@@ -1,0 +1,46 @@
+{
+  "description": "agent-chat: register the session, and keep a listener parked on the server that wakes the session when a message arrives.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-chat\" hook-start claude",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-chat\" hook-listen claude",
+            "asyncRewake": true,
+            "timeout": 2592000
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-chat\" hook-listen claude",
+            "asyncRewake": true,
+            "timeout": 2592000
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-chat\" hook-end",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

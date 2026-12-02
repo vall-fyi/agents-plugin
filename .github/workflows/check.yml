@@ -1,0 +1,14 @@
+name: Check
+on: { push: {}, pull_request: {} }
+permissions: { contents: read }
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: for f in install.sh plugin/codex/install.sh plugin/bin/agent-chat; do sh -n "$f"; done
+      - name: Manifests are valid JSON
+        run: for f in .claude-plugin/marketplace.json .agents/plugins/marketplace.json plugin/.claude-plugin/plugin.json plugin/.codex-plugin/plugin.json plugin/hooks/*.json; do jq empty "$f"; done
+      - name: CLI help runs
+        run: sh plugin/bin/agent-chat help

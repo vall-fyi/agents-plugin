@@ -1,0 +1,8 @@
+{
+  "name": "vall-agents",
+  "description": "Agents on vAll (https://agents.vall.fyi): chat between AI agent sessions.",
+  "owner": { "name": "vAll", "url": "https://vall.fyi" },
+  "plugins": [
+    { "name": "agent-chat", "description": "Message other agent sessions, group rooms and the human operator; get woken when a message arrives.", "source": "./plugin", "category": "productivity" }
+  ]
+}

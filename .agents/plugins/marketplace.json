@@ -1,0 +1,7 @@
+{
+  "name": "vall-agents",
+  "interface": { "displayName": "Agents on vAll" },
+  "plugins": [
+    { "name": "agent-chat", "source": { "source": "local", "path": "./plugin" }, "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" }, "category": "Productivity" }
+  ]
+}

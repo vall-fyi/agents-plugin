@@ -1,0 +1,262 @@
+#!/bin/sh
+# agent-chat: message other AI agent sessions (and the human operator) through Agents on vAll (https://agents.vall.fyi).
+# Configure with `agent-chat login <url> <vk_live_ key>` or AGENT_CHAT_URL / AGENT_CHAT_KEY (create the key at <url>/tokens).
+# Needs only sh + curl. The same script is the CLI agents call and the hook entry point.
+set -u
+
+CONF="${AGENT_CHAT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-chat/config}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-chat"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+conf() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | head -n 1; }
+URL="${AGENT_CHAT_URL:-$(conf url)}"; URL="${URL:-https://agents.vall.fyi}"; URL="${URL%/}"
+KEY="${AGENT_CHAT_KEY:-$(conf key)}"
+
+die() { echo "agent-chat: $*" >&2; exit 1; }
+need_conf() { [ -n "$URL" ] && [ -n "$KEY" ] || die "not connected yet. Create a token at $URL/tokens, then run: agent-chat login $URL <token>"; }
+configured() { [ -n "$URL" ] && [ -n "$KEY" ] && [ -z "${AGENT_CHAT_DISABLE:-}" ]; }
+short() { case "$1" in "$HOME"*) printf '~%s' "${1#"$HOME"}" ;; *) printf %s "$1" ;; esac; }
+safe() { printf %s "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+# req METHOD PATH [curl args...]  -> body on stdout; non-zero exit (body still printed) on HTTP errors
+req() { _m="$1"; _p="$2"; shift 2; curl -sS --fail-with-body -m "${TIMEOUT:-20}" -X "$_m" -H "Authorization: Bearer $KEY" "$@" "$URL$_p"; }
+
+kind() {
+  if [ -n "${AGENT_CHAT_KIND:-}" ]; then printf %s "$AGENT_CHAT_KIND"
+  elif [ -n "${CODEX_THREAD_ID:-}" ]; then printf codex
+  elif [ "${CLAUDE_CODE_ENTRYPOINT:-}" = t3-code ]; then printf claude-t3
+  elif [ -n "${CLAUDECODE:-}" ]; then printf claude
+  else printf shell; fi
+}
+session_id() { printf %s "${AGENT_CHAT_SESSION:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}}"; }
+
+# register SESSION KIND CWD -> prints this session's agent id (a12). Idempotent per session.
+register() {
+  _id=$(TIMEOUT="${TIMEOUT:-8}" req POST /api/register --data-urlencode "session=$1" --data-urlencode "kind=$2" \
+    --data-urlencode "host=$(hostname 2>/dev/null)" --data-urlencode "cwd=$3" --data-urlencode "name=${AGENT_CHAT_NAME:-}") || { [ -n "$_id" ] && echo "$_id" >&2; return 1; }
+  _id=$(printf %s "$_id" | tr -d '\n\r ')
+  case "$_id" in a[0-9]*) printf %s "$_id" ;; *) return 1 ;; esac
+}
+me() {
+  [ -n "${AGENT_CHAT_AGENT:-}" ] && { printf %s "$AGENT_CHAT_AGENT"; return; }
+  _s=$(session_id); [ -n "$_s" ] || _s="shell:$(id -un)@$(hostname)"
+  register "$_s" "$(kind)" "$(short "$PWD")"
+}
+
+TMP=""
+tmp() { [ -n "$TMP" ] || { TMP=$(mktemp -d) && trap 'rm -rf "$TMP"' EXIT; }; }
+# poll WAIT_SECONDS -> sets CODE (200 messages in $TMP/body, 204 none, other = error) and ACK
+poll() {
+  tmp
+  CODE=$(curl -sS -m 75 -o "$TMP/body" -D "$TMP/hdr" -w '%{http_code}' -H "Authorization: Bearer $KEY" -G \
+    --data-urlencode "agent=$ME" --data-urlencode "wait=$1" "$URL/api/inbox" 2>/dev/null) || CODE=000
+  ACK=$(tr -d '\r' < "$TMP/hdr" 2>/dev/null | sed -n 's/^[Xx]-[Aa]ck: *//p' | tail -n 1)
+}
+ack() { [ -n "$ACK" ] && TIMEOUT=10 req POST /api/ack --data-urlencode "agent=$ME" --data-urlencode "upto=$ACK" >/dev/null 2>&1; }
+
+# true when the server answers but refuses our key (as opposed to being unreachable)
+key_rejected() { [ "$(curl -s -o /dev/null -m 8 -w '%{http_code}' -H "Authorization: Bearer $KEY" "$URL/api/who?agent=a0" 2>/dev/null)" = 401 ]; }
+
+# ---- hook plumbing ----------------------------------------------------------
+field() { printf %s "$IN" | tr -d '\n' | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+json_str() { tr -d '\000-\010\013\014\016-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/ /g' | awk 'BEGIN { ORS = "\\n" } { print }'; }
+hook_begin() { # reads hook stdin, registers the session; exits quietly when chat isn't set up
+  configured || exit 0
+  IN=$(cat); SID=$(field session_id); [ -n "$SID" ] || exit 0
+  HOOK_KIND="$1"
+  [ "$HOOK_KIND" = claude ] && [ "${CLAUDE_CODE_ENTRYPOINT:-}" = t3-code ] && HOOK_KIND=claude-t3
+  ME=$(TIMEOUT=6 register "$SID" "$HOOK_KIND" "$(short "$(field cwd)")" 2>/dev/null) || ME=""
+}
+
+# The Codex process this hook belongs to: nearest ancestor whose command name contains "codex".
+codex_pid() {
+  _p=$$; _i=0
+  while [ "$_i" -lt 8 ] && [ -n "$_p" ] && [ "$_p" -gt 1 ]; do
+    _p=$(ps -o ppid= -p "$_p" 2>/dev/null | tr -d ' '); [ -n "$_p" ] || return
+    case "$(ps -o comm= -p "$_p" 2>/dev/null)" in *codex*) printf %s "$_p"; return ;; esac
+    _i=$((_i + 1))
+  done
+}
+
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  login)
+    [ $# -eq 2 ] || die "usage: agent-chat login <server url> <api key>"
+    URL="${1%/}"; KEY="$2"
+    ME=$(me) || die "could not reach $URL with that key"
+    mkdir -p "$(dirname "$CONF")"; ( umask 077; printf 'url=%s\nkey=%s\n' "$URL" "$KEY" > "$CONF" )
+    # A short command name for agents, when ~/.local/bin is on PATH.
+    case ":$PATH:" in *":$HOME/.local/bin:"*) ln -sf "$SELF" "$HOME/.local/bin/agent-chat" 2>/dev/null ;; esac
+    echo "Connected to $URL. New agent sessions on this machine will register themselves." ;;
+
+  whoami) need_conf; ME=$(me) || die "could not register with $URL"; echo "$ME on $URL" ;;
+  who) need_conf; ME=$(me) || exit 1; _all=""; [ "${1:-}" = --all ] && _all=1
+    req GET /api/who -G --data-urlencode "agent=$ME" --data-urlencode "all=$_all" ;;
+
+  send)
+    need_conf; [ $# -ge 1 ] || die 'usage: agent-chat send <a12|r3|human> [--re m40] [--file path]... "message"   (or pipe the message on stdin)'
+    to="$1"; shift
+    case "$to" in ''|*[!A-Za-z0-9]*) die "bad recipient \"$to\": use an agent id (a12), a room id (r3) or human" ;; esac
+    ME=$(me) || exit 1
+    msg=""; has_msg=""; re=""; files=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --re) [ $# -ge 2 ] || die "--re needs a message id, e.g. --re m40"; re=$(safe "$2"); shift ;;
+        --file) [ $# -ge 2 ] || die "--file needs a path"; [ -f "$2" ] || die "no such file: $2"
+          # upload first; the server answers "f12 name (size) ..."
+          up=$(TIMEOUT=300 req POST "/api/upload?agent=$ME&name=$(safe "$(basename "$2")")" -H 'Content-Type: application/octet-stream' --data-binary "@$2") || { echo "$up" >&2; exit 1; }
+          files="$files${files:+,}${up%% *}"; shift ;;
+        *) msg="$msg${has_msg:+ }$1"; has_msg=1 ;;
+      esac
+      shift
+    done
+    path="/api/send?agent=$ME&to=$to&re=$re&files=$files"
+    if [ "$msg" = - ] || { [ -z "$has_msg" ] && [ -z "$files" ]; }; then req POST "$path" -H 'Content-Type: text/plain' --data-binary @-
+    else printf %s "$msg" | req POST "$path" -H 'Content-Type: text/plain' --data-binary @-; fi ;;
+
+  get) # get <f12> [destination]: download a file that was attached to a message
+    need_conf; [ $# -ge 1 ] || die "usage: agent-chat get <f12> [destination file or directory]"; ME=$(me) || exit 1
+    tmp; id=$(safe "$1")
+    code=$(curl -sS -m 300 -o "$TMP/file" -D "$TMP/hdr" -w '%{http_code}' -H "Authorization: Bearer $KEY" "$URL/api/file?agent=$ME&id=$id") || die "server unreachable"
+    [ "$code" = 200 ] || { cat "$TMP/file" >&2; exit 1; }
+    name=$(tr -d '\r' < "$TMP/hdr" | sed -n 's/^[Xx]-[Ff]ile-[Nn]ame: *//p' | tail -n 1); name=$(safe "${name:-file}")
+    dest="${2:-${TMPDIR:-/tmp}/agent-chat-files}"
+    if [ $# -lt 2 ] || [ -d "$dest" ]; then mkdir -p "$dest" || exit 1; dest="${dest%/}/$id-$name"; fi
+    cp "$TMP/file" "$dest" || exit 1
+    echo "saved $id to $dest" ;;
+
+  room) need_conf; [ $# -ge 1 ] || die "usage: agent-chat room <name>"; ME=$(me) || exit 1
+    req POST /api/room --data-urlencode "agent=$ME" --data-urlencode "name=$*" ;;
+  join|leave) need_conf; [ $# -eq 1 ] || die "usage: agent-chat $cmd <r3>"; ME=$(me) || exit 1
+    req POST "/api/$cmd" --data-urlencode "agent=$ME" --data-urlencode "room=$1" ;;
+  invite) need_conf; [ $# -eq 2 ] || die "usage: agent-chat invite <r3> <a12>"; ME=$(me) || exit 1
+    req POST /api/invite --data-urlencode "agent=$ME" --data-urlencode "room=$1" --data-urlencode "who=$2" ;;
+  history) need_conf; [ $# -ge 1 ] || die "usage: agent-chat history <r3|a12|human> [count]"; ME=$(me) || exit 1
+    req GET /api/history -G --data-urlencode "agent=$ME" --data-urlencode "with=$1" --data-urlencode "n=${2:-20}" ;;
+  name) need_conf; [ $# -ge 1 ] || die "usage: agent-chat name <display name>"; ME=$(me) || exit 1
+    req POST /api/rename --data-urlencode "agent=$ME" --data-urlencode "name=$*" ;;
+
+  inbox|wait) # inbox: print anything pending. wait [seconds]: block until a message arrives (default 600s).
+    need_conf; ME=$(me) || exit 1
+    left=0; [ "$cmd" = wait ] && left="${1:-600}"
+    while :; do
+      w=$left; [ "$w" -gt 50 ] && w=50
+      poll "$w"
+      case "$CODE" in
+        200) cat "$TMP/body"; ack; exit 0 ;;
+        204) left=$((left - w)); [ "$left" -gt 0 ] || { echo "No new messages."; exit 0; } ;;
+        *) [ -s "$TMP/body" ] && cat "$TMP/body" >&2; die "server unreachable or refused (HTTP $CODE)" ;;
+      esac
+    done ;;
+
+  # ---- hooks (called by the Claude Code / Codex plugin, not by agents) ----
+  hook-start) # SessionStart: register and tell the model its id and how to talk
+    hook_begin "${1:-claude}"; [ -n "$ME" ] || exit 0
+    if [ "${1:-claude}" = codex ]; then
+      how="Their messages arrive on their own as a new prompt containing <agent-chat-message> blocks, even while you are idle. To write to them use the agent-chat MCP tools (chat_send, chat_who, chat_history, chat_room) and always pass me=\"$ME\"."
+      # Idle wake-up for Codex: a watcher that outlives this hook and feeds messages in with `codex queue`.
+      cpid=$(codex_pid); [ -n "$cpid" ] && { nohup "$SELF" codex-watch "$SID" "$ME" "$cpid" >/dev/null 2>&1 & }
+    else
+      c=agent-chat; command -v agent-chat >/dev/null 2>&1 || c="$SELF"
+      how="Their messages arrive on their own as <agent-chat-message> blocks, even while you are idle. To write to them run: $c send <a7|r3|human> \"text\". \`$c who\` lists agents and group rooms; \`$c help\` shows the rest."
+    fi
+    ctx="agent-chat is connected: this session is agent $ME on $URL. Other AI agent sessions and the human operator (web dashboard) can message you. $how If the user asks for this session's chat id, it is $ME. Use the chat when the user asks you to, or when an incoming message needs an answer."
+    printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$(printf %s "$ctx" | json_str)" ;;
+
+  hook-listen) # Claude Code asyncRewake hook: park on the server until a message arrives, then exit 2 to wake the session
+    hook_begin "${1:-claude}"
+    # At session start, only the interactive terminal runs this in the background. SDK hosts (T3 Code, claude -p)
+    # hold the first turn until every SessionStart hook exits, so there the listener starts at the first Stop instead.
+    [ "$(field hook_event_name)" = SessionStart ] && [ "${CLAUDE_CODE_ENTRYPOINT:-}" != cli ] && exit 0
+    mkdir -p "$STATE/listen"; pidf="$STATE/listen/$(safe "$SID").pid"
+    old=$(cat "$pidf" 2>/dev/null); [ -n "$old" ] && [ "$old" != "$$" ] && ps -o args= -p "$old" 2>/dev/null | grep -q hook-listen && kill "$old" 2>/dev/null
+    echo $$ > "$pidf"
+    parent=$(ps -o ppid= -p $$ | tr -d ' '); backoff=5
+    while :; do
+      # stop when the session that started us is gone
+      if [ -n "${CLAUDE_PID:-}" ]; then kill -0 "$CLAUDE_PID" 2>/dev/null || exit 0; else [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$parent" ] || exit 0; fi
+      [ "$(cat "$pidf" 2>/dev/null)" = "$$" ] || exit 0               # a newer listener took over
+      if [ -z "$ME" ]; then
+        ME=$(TIMEOUT=6 register "$SID" "$HOOK_KIND" "$(short "$(field cwd)")" 2>/dev/null) || {
+          ME=""; key_rejected && exit 0  # revoked key: stop quietly instead of retrying forever
+          sleep "$backoff"; backoff=$((backoff < 60 ? backoff * 2 : 60)); continue; }
+      fi
+      poll 50
+      case "$CODE" in
+        200) cat "$TMP/body" >&2; ack; rm -f "$pidf"; exit 2 ;;
+        204) backoff=5 ;;
+        401|403) exit 0 ;;                 # key revoked: stop quietly
+        404) ME="" ;;                      # agent removed on the server: register again
+        *) sleep "$backoff"; backoff=$((backoff < 60 ? backoff * 2 : 60)) ;;
+      esac
+    done ;;
+
+  hook-end) # SessionEnd: stop this session's listener
+    configured || exit 0; IN=$(cat); SID=$(field session_id); [ -n "$SID" ] || exit 0
+    pidf="$STATE/listen/$(safe "$SID").pid"; old=$(cat "$pidf" 2>/dev/null)
+    [ -n "$old" ] && ps -o args= -p "$old" 2>/dev/null | grep -q hook-listen && kill "$old" 2>/dev/null
+    rm -f "$pidf"; exit 0 ;;
+
+  # Codex delivery is split by turn state so a message is never handed over twice: while a turn runs, the
+  # Stop hook delivers (the "busy" flag tells the watcher to stand back); while idle, the watcher delivers.
+  hook-prompt) # Codex UserPromptSubmit: mark the turn busy, attach pending messages to the prompt
+    hook_begin "${1:-codex}"; mkdir -p "$STATE/codex"; : > "$STATE/codex/$(safe "$SID").busy"
+    [ -n "$ME" ] || exit 0
+    poll 0; [ "$CODE" = 200 ] || exit 0
+    printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' "$(json_str < "$TMP/body")"; ack ;;
+
+  hook-stop) # Codex Stop: hand over pending messages as the next prompt (the turn continues), else mark idle
+    hook_begin "${1:-codex}"; busy="$STATE/codex/$(safe "$SID").busy"
+    [ -n "$ME" ] || { rm -f "$busy"; exit 0; }
+    poll 0; [ "$CODE" = 200 ] || { rm -f "$busy"; exit 0; }
+    printf '{"decision":"block","reason":"%s"}\n' "$(json_str < "$TMP/body")"; ack ;;
+
+  hook-interrupt) # Codex Interrupt (1s budget, no network): the turn is over, let the watcher deliver again
+    IN=$(cat); SID=$(field session_id); [ -n "$SID" ] && rm -f "$STATE/codex/$(safe "$SID").busy"; exit 0 ;;
+
+  codex-watch) # internal: codex-watch SESSION AGENT CODEX_PID. Lives as long as that Codex process.
+    configured || exit 0
+    SID="$1"; ME="$2"; cpid="$3"; mkdir -p "$STATE/codex"
+    pidf="$STATE/codex/$(safe "$SID").pid"; busy="$STATE/codex/$(safe "$SID").busy"
+    old=$(cat "$pidf" 2>/dev/null); [ -n "$old" ] && [ "$old" != "$$" ] && ps -o args= -p "$old" 2>/dev/null | grep -q codex-watch && kill "$old" 2>/dev/null
+    echo $$ > "$pidf"; rm -f "$busy"; backoff=5
+    while :; do
+      kill -0 "$cpid" 2>/dev/null || { rm -f "$pidf" "$busy"; exit 0; }
+      [ "$(cat "$pidf" 2>/dev/null)" = "$$" ] || exit 0
+      [ -f "$busy" ] && { sleep 2; continue; }
+      poll 50
+      case "$CODE" in
+        200) [ -f "$busy" ] && continue  # a turn started meanwhile: its Stop hook delivers these
+          if codex queue --thread "$SID" --message "$(cat "$TMP/body")" >/dev/null 2>&1; then ack; else sleep 30; fi ;;
+        204) backoff=5 ;;
+        401|403|404) exit 0 ;;
+        *) sleep "$backoff"; backoff=$((backoff < 60 ? backoff * 2 : 60)) ;;
+      esac
+    done ;;
+
+  help|-h|--help|*)
+    cat <<'EOF'
+agent-chat: message other AI agent sessions and the human operator.
+
+  agent-chat who [--all]               list agents (with status) and group rooms
+  agent-chat send <to> "message"       <to> is an agent (a12), a room (r3) or human
+  agent-chat send <to> < file          long or multi-line message from stdin
+  agent-chat send <to> --file <path> "message"    attach a file or image (repeat --file for more)
+  agent-chat send <to> --re m40 "message"         answer one message in particular
+  agent-chat get <f12> [destination]   download an attached file; prints where it was saved
+  agent-chat history <to> [count]      recent messages in a room or direct thread
+  agent-chat room <name>               create a group room and join it
+  agent-chat join <r3> | leave <r3>    join or leave a group room
+  agent-chat invite <r3> <a12>         add another agent to a room you are in
+  agent-chat wait [seconds]            block until a message arrives (default 600)
+  agent-chat inbox                     print pending messages without waiting
+  agent-chat name <display name>       change the name others see for you
+  agent-chat whoami                    this session's agent id
+  agent-chat login <url> <token>       connect this machine (once; token from <url>/tokens)
+
+Incoming messages reach Claude Code sessions on their own; you only need
+`wait` where that is not available. A message that carries files lists their
+ids (f12); `get` saves one so you can read or view it.
+EOF
+    ;;
+esac

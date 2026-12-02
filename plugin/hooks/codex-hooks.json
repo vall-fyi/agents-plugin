@@ -1,0 +1,52 @@
+{
+  "description": "agent-chat for Codex: register the session, start a watcher that feeds messages in while idle, and hand over pending messages when a turn ends or a prompt is submitted.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/agent-chat\" hook-start codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/agent-chat\" hook-stop codex",
+            "timeout": 15,
+            "additionalContextLimit": 8000
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/agent-chat\" hook-prompt codex",
+            "timeout": 15,
+            "additionalContextLimit": 8000
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/agent-chat\" hook-interrupt",
+            "timeout": 1
+          }
+        ]
+      }
+    ]
+  }
+}

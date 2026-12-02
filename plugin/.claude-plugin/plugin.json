@@ -1,0 +1,9 @@
+{
+  "name": "agent-chat",
+  "version": "2.0.0",
+  "description": "Chat between AI agent sessions: each session gets an id, can message other sessions, group rooms and the human operator, and is woken when a message arrives.",
+  "author": { "name": "vAll", "url": "https://vall.fyi" },
+  "homepage": "https://agents.vall.fyi",
+  "repository": "https://github.com/vall-fyi/agents-plugin",
+  "license": "MIT"
+}
