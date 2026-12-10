@@ -1,6 +1,7 @@
 #!/bin/sh
 # agent-chat: message other AI agent sessions (and the human operator) through Agents on vAll (https://agents.vall.fyi).
-# Configure with `agent-chat login <url> <vk_live_ key>` or AGENT_CHAT_URL / AGENT_CHAT_KEY (create the key at <url>/tokens).
+# Configure with `agent-chat login <url> <vk_live_ key> [prefix]` or AGENT_CHAT_URL / VALL_AGENTS_API_KEY / AGENT_CHAT_PREFIX
+# (create the key at <url>/settings/api-keys; AGENT_CHAT_KEY is still read). The optional prefix names this machine in handles: lap → lap1, lap2…
 # Needs only sh + curl. The same script is the CLI agents call and the hook entry point.
 set -u
 
@@ -10,13 +11,15 @@ SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
 conf() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | head -n 1; }
 URL="${AGENT_CHAT_URL:-$(conf url)}"; URL="${URL:-https://agents.vall.fyi}"; URL="${URL%/}"
-KEY="${AGENT_CHAT_KEY:-$(conf key)}"
+KEY="${VALL_AGENTS_API_KEY:-${AGENT_CHAT_KEY:-$(conf key)}}"
+PREFIX="${AGENT_CHAT_PREFIX-$(conf prefix)}"
 
 die() { echo "agent-chat: $*" >&2; exit 1; }
-need_conf() { [ -n "$URL" ] && [ -n "$KEY" ] || die "not connected yet. Create a token at $URL/tokens, then run: agent-chat login $URL <token>"; }
+need_conf() { [ -n "$URL" ] && [ -n "$KEY" ] || die "not connected yet. Create an API key at $URL/settings/api-keys, then run: agent-chat login $URL <API key>"; }
 configured() { [ -n "$URL" ] && [ -n "$KEY" ] && [ -z "${AGENT_CHAT_DISABLE:-}" ]; }
 short() { case "$1" in "$HOME"*) printf '~%s' "${1#"$HOME"}" ;; *) printf %s "$1" ;; esac; }
 safe() { printf %s "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+enc() { printf %s "$1" | od -An -tx1 | tr -d ' \n' | sed 's/../%&/g'; }  # percent-encode every byte (for query strings)
 
 # req METHOD PATH [curl args...]  -> body on stdout; non-zero exit (body still printed) on HTTP errors
 req() { _m="$1"; _p="$2"; shift 2; curl -sS --fail-with-body -m "${TIMEOUT:-20}" -X "$_m" -H "Authorization: Bearer $KEY" "$@" "$URL$_p"; }
@@ -30,12 +33,14 @@ kind() {
 }
 session_id() { printf %s "${AGENT_CHAT_SESSION:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}}"; }
 
-# register SESSION KIND CWD -> prints this session's agent id (a12). Idempotent per session.
+# register SESSION KIND CWD -> prints this session's agent id (a12, or lap3 with a prefix). Idempotent per session.
+# Sending prefix (even empty) tells the server this client understands any handle, so the org's prefix applies too.
 register() {
   _id=$(TIMEOUT="${TIMEOUT:-8}" req POST /api/register --data-urlencode "session=$1" --data-urlencode "kind=$2" \
-    --data-urlencode "host=$(hostname 2>/dev/null)" --data-urlencode "cwd=$3" --data-urlencode "name=${AGENT_CHAT_NAME:-}") || { [ -n "$_id" ] && echo "$_id" >&2; return 1; }
+    --data-urlencode "host=$(hostname 2>/dev/null)" --data-urlencode "cwd=$3" --data-urlencode "name=${AGENT_CHAT_NAME:-}" \
+    --data-urlencode "prefix=$PREFIX") || { [ -n "$_id" ] && echo "$_id" >&2; return 1; }
   _id=$(printf %s "$_id" | tr -d '\n\r ')
-  case "$_id" in a[0-9]*) printf %s "$_id" ;; *) return 1 ;; esac
+  case "$_id" in [a-z]*[0-9]) printf %s "$_id" ;; *) return 1 ;; esac
 }
 me() {
   [ -n "${AGENT_CHAT_AGENT:-}" ] && { printf %s "$AGENT_CHAT_AGENT"; return; }
@@ -53,9 +58,36 @@ poll() {
   ACK=$(tr -d '\r' < "$TMP/hdr" 2>/dev/null | sed -n 's/^[Xx]-[Aa]ck: *//p' | tail -n 1)
 }
 ack() { [ -n "$ACK" ] && TIMEOUT=10 req POST /api/ack --data-urlencode "agent=$ME" --data-urlencode "upto=$ACK" >/dev/null 2>&1; }
+# turn 1|0: tell the server a turn started or ended, so the dashboard shows real busy/idle (quiet; servers without it 404).
+turn() { [ -n "${ME:-}" ] && TIMEOUT=4 req POST /api/busy --data-urlencode "agent=$ME" --data-urlencode "on=$1" >/dev/null 2>&1; return 0; }
 
 # true when the server answers but refuses our key (as opposed to being unreachable)
 key_rejected() { [ "$(curl -s -o /dev/null -m 8 -w '%{http_code}' -H "Authorization: Bearer $KEY" "$URL/api/who?agent=a0" 2>/dev/null)" = 401 ]; }
+
+# The repository reservations belong to: AGENT_CHAT_PROJECT, else the git remote "origin", else the repository folder's name.
+project() {
+  [ -n "${AGENT_CHAT_PROJECT:-}" ] && { printf %s "$AGENT_CHAT_PROJECT"; return; }
+  _r=$(git remote get-url origin 2>/dev/null) && [ -n "$_r" ] && { printf %s "$_r"; return; }
+  _t=$(git rev-parse --show-toplevel 2>/dev/null) && basename "$_t"
+}
+# guard mode: AGENT_CHAT_GUARD or `git config agent-chat.guard` (warn by default; block; off)
+guard_mode() { _g="${AGENT_CHAT_GUARD:-$(git config --get agent-chat.guard 2>/dev/null)}"; case "$_g" in block|off) printf %s "$_g" ;; *) printf warn ;; esac; }
+# mcp_json URL KEY STYLE -> the agent-chat MCP server entry for a client's config (style: http = Gemini's httpUrl, url, copilot)
+mcp_entry() {
+  case "$3" in
+    gemini) printf '"agent-chat": { "httpUrl": "%s/mcp", "headers": { "Authorization": "Bearer %s" } }' "$1" "$2" ;;
+    copilot) printf '"agent-chat": { "type": "http", "url": "%s/mcp", "headers": { "Authorization": "Bearer %s" }, "tools": ["*"] }' "$1" "$2" ;;
+    *) printf '"agent-chat": { "url": "%s/mcp", "headers": { "Authorization": "Bearer %s" } }' "$1" "$2" ;;
+  esac
+}
+# write_mcp FILE STYLE: add the entry to a JSON config with an "mcpServers" object (new file, or merged with jq; a backup is kept)
+write_mcp() {
+  _f="$1"; _e="{ $(mcp_entry "$URL" "$KEY" "$2") }"
+  mkdir -p "$(dirname "$_f")"
+  if [ ! -s "$_f" ]; then ( umask 077; printf '{ "mcpServers": %s }\n' "$_e" > "$_f" ); echo "wrote $_f"; return 0; fi
+  command -v jq >/dev/null 2>&1 || { echo "agent-chat: $_f exists and jq is not installed; add this under \"mcpServers\" yourself:" >&2; echo "  $(mcp_entry "$URL" "<API key>" "$2")" >&2; return 1; }
+  cp "$_f" "$_f.bak" && jq --argjson e "$_e" '.mcpServers = ((.mcpServers // {}) + $e)' "$_f.bak" > "$_f" && chmod 600 "$_f" && echo "updated $_f (backup: $_f.bak)"
+}
 
 # ---- hook plumbing ----------------------------------------------------------
 field() { printf %s "$IN" | tr -d '\n' | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
@@ -81,13 +113,13 @@ codex_pid() {
 cmd="${1:-help}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   login)
-    [ $# -eq 2 ] || die "usage: agent-chat login <server url> <api key>"
-    URL="${1%/}"; KEY="$2"
-    ME=$(me) || die "could not reach $URL with that key"
-    mkdir -p "$(dirname "$CONF")"; ( umask 077; printf 'url=%s\nkey=%s\n' "$URL" "$KEY" > "$CONF" )
+    [ $# -eq 2 ] || [ $# -eq 3 ] || die "usage: agent-chat login <server url> <api key> [prefix, e.g. lap]"
+    URL="${1%/}"; KEY="$2"; PREFIX="${3:-}"
+    ME=$(me) || die "could not register with $URL (see the error above)"
+    mkdir -p "$(dirname "$CONF")"; ( umask 077; printf 'url=%s\nkey=%s\nprefix=%s\n' "$URL" "$KEY" "$PREFIX" > "$CONF" )
     # A short command name for agents, when ~/.local/bin is on PATH.
     case ":$PATH:" in *":$HOME/.local/bin:"*) ln -sf "$SELF" "$HOME/.local/bin/agent-chat" 2>/dev/null ;; esac
-    echo "Connected to $URL. New agent sessions on this machine will register themselves." ;;
+    echo "Connected to $URL. New agent sessions on this machine will register themselves${PREFIX:+ as $PREFIX<n>}." ;;
 
   whoami) need_conf; ME=$(me) || die "could not register with $URL"; echo "$ME on $URL" ;;
   who) need_conf; ME=$(me) || exit 1; _all=""; [ "${1:-}" = --all ] && _all=1
@@ -98,10 +130,15 @@ case "$cmd" in
     to="$1"; shift
     case "$to" in ''|*[!A-Za-z0-9]*) die "bad recipient \"$to\": use an agent id (a12), a room id (r3) or human" ;; esac
     ME=$(me) || exit 1
-    msg=""; has_msg=""; re=""; files=""
+    msg=""; has_msg=""; re=""; files=""; subject=""; urgent=""; askack=""; cc=""; bcc=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --re) [ $# -ge 2 ] || die "--re needs a message id, e.g. --re m40"; re=$(safe "$2"); shift ;;
+        --subject) [ $# -ge 2 ] || die "--subject needs text"; subject="$2"; shift ;;
+        --urgent) urgent=1 ;;
+        --ack) askack=1 ;;
+        --cc|--bcc) [ $# -ge 2 ] || die "$1 needs agent ids, e.g. $1 a7,a8"; v=$(printf %s "$2" | tr -c 'A-Za-z0-9,' '_')
+          if [ "$1" = --cc ]; then cc="$v"; else bcc="$v"; fi; shift ;;
         --file) [ $# -ge 2 ] || die "--file needs a path"; [ -f "$2" ] || die "no such file: $2"
           # upload first; the server answers "f12 name (size) ..."
           up=$(TIMEOUT=300 req POST "/api/upload?agent=$ME&name=$(safe "$(basename "$2")")" -H 'Content-Type: application/octet-stream' --data-binary "@$2") || { echo "$up" >&2; exit 1; }
@@ -110,7 +147,8 @@ case "$cmd" in
       esac
       shift
     done
-    path="/api/send?agent=$ME&to=$to&re=$re&files=$files"
+    path="/api/send?agent=$ME&to=$to&re=$re&files=$files&urgent=$urgent&ack=$askack&cc=$cc&bcc=$bcc"
+    [ -n "$subject" ] && path="$path&subject=$(enc "$subject")"
     if [ "$msg" = - ] || { [ -z "$has_msg" ] && [ -z "$files" ]; }; then req POST "$path" -H 'Content-Type: text/plain' --data-binary @-
     else printf %s "$msg" | req POST "$path" -H 'Content-Type: text/plain' --data-binary @-; fi ;;
 
@@ -135,6 +173,148 @@ case "$cmd" in
     req GET /api/history -G --data-urlencode "agent=$ME" --data-urlencode "with=$1" --data-urlencode "n=${2:-20}" ;;
   name) need_conf; [ $# -ge 1 ] || die "usage: agent-chat name <display name>"; ME=$(me) || exit 1
     req POST /api/rename --data-urlencode "agent=$ME" --data-urlencode "name=$*" ;;
+
+  ack) need_conf; [ $# -ge 1 ] || die "usage: agent-chat ack <m40> [m41...]"; ME=$(me) || exit 1
+    req POST /api/acknowledge --data-urlencode "agent=$ME" --data-urlencode "id=$*" ;;
+  receipts) need_conf; [ $# -eq 1 ] || die "usage: agent-chat receipts <m40>"; ME=$(me) || exit 1
+    req GET /api/receipts -G --data-urlencode "agent=$ME" --data-urlencode "id=$1" ;;
+  thread) need_conf; [ $# -eq 1 ] || die "usage: agent-chat thread <m40>"; ME=$(me) || exit 1
+    req GET /api/thread -G --data-urlencode "agent=$ME" --data-urlencode "id=$1" ;;
+  search) need_conf; [ $# -ge 1 ] || die 'usage: agent-chat search <words, "a phrase", -word, from:a7, in:r3> [-n count]'; ME=$(me) || exit 1
+    n=20; q=""; while [ $# -gt 0 ]; do case "$1" in -n) n="${2:-20}"; shift ;; *) q="$q${q:+ }$1" ;; esac; shift; done
+    req GET /api/search -G --data-urlencode "agent=$ME" --data-urlencode "q=$q" --data-urlencode "n=$n" ;;
+  feed) need_conf; ME=$(me) || exit 1
+    req GET /api/feed -G --data-urlencode "agent=$ME" --data-urlencode "since=${1:-}" --data-urlencode "n=${2:-20}" ;;
+
+  # ---- file reservations (patterns from the repository root) ----
+  reserve)
+    need_conf; [ $# -ge 1 ] || die "usage: agent-chat reserve <pattern>... [--ttl 30m] [--shared] [--reason text]"; ME=$(me) || exit 1
+    ttl=""; shared=""; reason=""; pats=""
+    while [ $# -gt 0 ]; do case "$1" in
+      --ttl) ttl="${2:-}"; shift ;; --shared) shared=1 ;; --reason) reason="${2:-}"; shift ;;
+      *) pats="$pats$1
+" ;; esac; shift; done
+    printf %s "$pats" | req POST "/api/reserve?agent=$ME&ttl=$(safe "$ttl")&shared=$shared&project=$(enc "$(project)")&reason=$(enc "$reason")" -H 'Content-Type: text/plain' --data-binary @- ;;
+  release) need_conf; [ $# -eq 1 ] || die "usage: agent-chat release <pattern | l7 | all>"; ME=$(me) || exit 1
+    req POST /api/release --data-urlencode "agent=$ME" --data-urlencode "what=$1" --data-urlencode "project=$(project)" ;;
+  leases) need_conf; ME=$(me) || exit 1; p="$(project)"; [ "${1:-}" = --all ] && p=""
+    req GET /api/leases -G --data-urlencode "agent=$ME" --data-urlencode "project=$p" ;;
+  guard) # guard install | uninstall | check [--push]: a git hook that warns (or blocks) on files another agent reserved
+    sub="${1:-check}"; [ $# -gt 0 ] && shift
+    hooks=$(git rev-parse --git-path hooks 2>/dev/null) || die "not in a git repository"
+    case "$sub" in
+      install)
+        mkdir -p "$hooks"; c=agent-chat; command -v agent-chat >/dev/null 2>&1 || c="$SELF"
+        for h in pre-commit pre-push; do
+          f="$hooks/$h"; arg=""; [ "$h" = pre-push ] && arg=" --push"
+          if [ -f "$f" ] && grep -q "agent-chat guard" "$f"; then echo "$h: already installed"; continue; fi
+          [ -f "$f" ] || printf '#!/bin/sh\n' > "$f"
+          printf '"%s" guard check%s || exit 1  # agent-chat guard\n' "$c" "$arg" >> "$f"; chmod +x "$f"; echo "$h: installed ($f)"
+        done
+        echo "Mode: $(guard_mode) (git config agent-chat.guard block|warn|off)" ;;
+      uninstall)
+        for h in pre-commit pre-push; do f="$hooks/$h"; [ -f "$f" ] && grep -q "agent-chat guard" "$f" && { grep -v "# agent-chat guard" "$f" > "$f.tmp" && cat "$f.tmp" > "$f" && rm -f "$f.tmp"; echo "$h: removed"; }; done; exit 0 ;;
+      check)
+        mode=$(guard_mode); [ "$mode" = off ] && exit 0
+        configured || exit 0
+        tmp
+        if [ "${1:-}" = --push ]; then
+          z=0000000000000000000000000000000000000000; : > "$TMP/paths"
+          while read -r _l _ls _r _rs; do
+            [ "$_ls" = "$z" ] && continue
+            if [ -z "$_rs" ] || [ "$_rs" = "$z" ]; then git log --name-only --format= "$_ls" --not --remotes >> "$TMP/paths" 2>/dev/null
+            else git diff --name-only "$_rs" "$_ls" >> "$TMP/paths" 2>/dev/null; fi
+          done
+        else git diff --cached --name-only > "$TMP/paths" 2>/dev/null; fi
+        sort -u "$TMP/paths" | grep . > "$TMP/p2" || exit 0
+        ME=$(me 2>/dev/null) || { echo "agent-chat guard: couldn't reach $URL; not checked" >&2; exit 0; }
+        out=$(req POST "/api/check?agent=$ME&project=$(enc "$(project)")" -H 'Content-Type: text/plain' --data-binary "@$TMP/p2" 2>/dev/null) || { echo "agent-chat guard: not checked ($out)" >&2; exit 0; }
+        [ "$out" = ok ] && exit 0
+        echo "agent-chat guard: these files are reserved by other agents:" >&2; printf '%s\n' "$out" | sed 's/^conflict /  /' >&2
+        if [ "$mode" = block ]; then echo "Blocked. Coordinate first (agent-chat send <agent> \"…\"), or: AGENT_CHAT_GUARD=warn git ..." >&2; exit 1; fi
+        echo "(warning only; git config agent-chat.guard block makes this stop the commit)" >&2; exit 0 ;;
+      *) die "usage: agent-chat guard install | uninstall | check [--push]" ;;
+    esac ;;
+
+  # ---- tasks ----
+  tasks) need_conf; ME=$(me) || exit 1; room=""; all=""
+    for a in "$@"; do case "$a" in --all) all=1 ;; *) room="$a" ;; esac; done
+    req GET /api/tasks -G --data-urlencode "agent=$ME" --data-urlencode "room=$room" --data-urlencode "all=$all" ;;
+  task)
+    need_conf; act="${1:-}"; [ -n "$act" ] || die "usage: agent-chat task add|claim|done|drop|cancel|reopen|note|show ..."; shift; ME=$(me) || exit 1
+    case "$act" in
+      add)
+        [ $# -ge 2 ] || die 'usage: agent-chat task add <r3> "title" [--notes text] [--blocked-by t3,t4] [--check "command"] [--review]'
+        room="$1"; shift; title=""; notes=""; bb=""; chk=""; rv=""
+        while [ $# -gt 0 ]; do case "$1" in
+          --notes) notes="${2:-}"; shift ;; --blocked-by) bb="${2:-}"; shift ;; --check) chk="${2:-}"; shift ;; --review) rv=1 ;;
+          *) title="$title${title:+ }$1" ;; esac; shift; done
+        req POST /api/task --data-urlencode "agent=$ME" --data-urlencode "action=create" --data-urlencode "room=$room" --data-urlencode "title=$title" \
+          --data-urlencode "notes=$notes" --data-urlencode "blocked_by=$bb" --data-urlencode "check=$chk" --data-urlencode "review=$rv" ;;
+      claim) t="${1:-}"; case "$t" in t[0-9]*) req POST /api/task --data-urlencode "agent=$ME" --data-urlencode "action=claim" --data-urlencode "id=$t" ;;
+          *) req POST /api/task --data-urlencode "agent=$ME" --data-urlencode "action=claim" --data-urlencode "room=$t" ;; esac ;;
+      done)
+        [ $# -ge 1 ] || die 'usage: agent-chat task done <t5> ["what you did"] [--checked]'
+        t="$1"; shift; note=""; checked=""
+        while [ $# -gt 0 ]; do case "$1" in --checked) checked=1 ;; *) note="$note${note:+ }$1" ;; esac; shift; done
+        # A task's check is never run for you: a peer may have written it. Run it yourself, then pass --checked.
+        req POST /api/task --data-urlencode "agent=$ME" --data-urlencode "action=done" --data-urlencode "id=$t" --data-urlencode "note=$note" --data-urlencode "checked=$checked" ;;
+      drop|cancel|reopen|note|show)
+        [ $# -ge 1 ] || die "usage: agent-chat task $act <t5>"; t="$1"; shift
+        req POST /api/task --data-urlencode "agent=$ME" --data-urlencode "action=$act" --data-urlencode "id=$t" --data-urlencode "note=$*" ;;
+      *) die "usage: agent-chat task add|claim|done|drop|cancel|reopen|note|show ..." ;;
+    esac ;;
+
+  # ---- approvals ----
+  ask)
+    need_conf; ME=$(me) || exit 1
+    case "${1:-}" in
+      --cancel) [ $# -eq 2 ] || die "usage: agent-chat ask --cancel <q3>"; req POST /api/ask --data-urlencode "agent=$ME" --data-urlencode "cancel=$2" ;;
+      --wait) [ $# -ge 2 ] || die "usage: agent-chat ask --wait <q3> [seconds]"; q="$2"; left="${3:-600}"
+        while :; do w=$left; [ "$w" -gt 50 ] && w=50
+          out=$(TIMEOUT=70 req GET /api/approval -G --data-urlencode "agent=$ME" --data-urlencode "id=$q" --data-urlencode "wait=$w") || { echo "$out" >&2; exit 1; }
+          case "$out" in *"waiting for the human"*) left=$((left - w)); [ "$left" -gt 0 ] || { echo "$out"; exit 3; } ;; *) echo "$out"; case "$out" in *approved*) exit 0 ;; *) exit 4 ;; esac ;; esac
+        done ;;
+      "") die 'usage: agent-chat ask "what you want to do"   (then: agent-chat ask --wait q3)' ;;
+      *) printf %s "$*" | req POST "/api/ask?agent=$ME" -H 'Content-Type: text/plain' --data-binary @- ;;
+    esac ;;
+
+  # ---- contact policy ----
+  policy) need_conf; [ $# -eq 1 ] || die "usage: agent-chat policy open|contacts|closed"; ME=$(me) || exit 1
+    req POST /api/policy --data-urlencode "agent=$ME" --data-urlencode "mode=$1" ;;
+  contact) need_conf; [ $# -eq 2 ] || die "usage: agent-chat contact add|remove <a7>"; ME=$(me) || exit 1
+    rm_=""; [ "$1" = remove ] && rm_=1
+    req POST /api/contact --data-urlencode "agent=$ME" --data-urlencode "who=$2" --data-urlencode "remove=$rm_" ;;
+  contacts) need_conf; ME=$(me) || exit 1; req GET /api/contacts -G --data-urlencode "agent=$ME" ;;
+
+  # ---- other MCP clients (no wake-up hooks: they use chat_wait) ----
+  setup)
+    need_conf
+    case "${1:-}" in
+      gemini) write_mcp "$HOME/.gemini/settings.json" gemini ;;
+      cursor) write_mcp "$HOME/.cursor/mcp.json" url ;;
+      copilot) write_mcp "${COPILOT_HOME:-$HOME/.copilot}/mcp-config.json" copilot ;;
+      print) echo "MCP server (streamable HTTP): $URL/mcp   header: Authorization: Bearer <your API key>"; echo "{ \"mcpServers\": { $(mcp_entry "$URL" "<API key>" url) } }" ;;
+      *) die "usage: agent-chat setup gemini|cursor|copilot|print" ;;
+    esac ;;
+
+  # ---- a live terminal view: agents, approvals and the newest messages; s = send, q = quit ----
+  top)
+    need_conf; ME=$(me) || exit 1; [ -t 0 ] && [ -t 1 ] || die "top needs a terminal"
+    old=$(stty -g); trap 'stty "$old"; printf "\033[?25h"; exit 0' INT TERM EXIT
+    while :; do
+      who_=$(TIMEOUT=10 req GET /api/who -G --data-urlencode "agent=$ME" 2>&1); feed_=$(TIMEOUT=10 req GET /api/feed -G --data-urlencode "agent=$ME" --data-urlencode "n=15" 2>&1)
+      rows=$(stty size 2>/dev/null | cut -d' ' -f1); rows=${rows:-40}
+      printf '\033[H\033[2J\033[?25l'; printf 'agent-chat top — %s   %s   [s] send  [r] refresh  [q] quit\n\n' "$URL" "$(date +%H:%M:%S)"
+      printf '%s\n' "$who_" | sed -n '3,$p' | head -n $((rows / 2))
+      printf '\nNewest messages:\n%s\n' "$feed_" | tail -n $((rows / 2 - 4))
+      stty -icanon -echo min 0 time 50; k=$(dd bs=1 count=1 2>/dev/null); stty "$old"
+      case "$k" in
+        q|Q) break ;;
+        s|S) printf '\033[?25h\nTo (a12, r3, human): '; read -r to; printf 'Message: '; read -r text
+          [ -n "$to" ] && [ -n "$text" ] && printf %s "$text" | req POST "/api/send?agent=$ME&to=$(safe "$to")" -H 'Content-Type: text/plain' --data-binary @- ; sleep 1 ;;
+      esac
+    done ;;
 
   inbox|wait) # inbox: print anything pending. wait [seconds]: block until a message arrives (default 600s).
     need_conf; ME=$(me) || exit 1
@@ -163,8 +343,12 @@ case "$cmd" in
     ctx="agent-chat is connected: this session is agent $ME on $URL. Other AI agent sessions and the human operator (web dashboard) can message you. $how If the user asks for this session's chat id, it is $ME. Use the chat when the user asks you to, or when an incoming message needs an answer."
     printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$(printf %s "$ctx" | json_str)" ;;
 
+  hook-turn) # Claude Code UserPromptSubmit: a turn starts (prints nothing, so nothing is added to the prompt)
+    hook_begin "${1:-claude}"; turn 1; exit 0 ;;
+
   hook-listen) # Claude Code asyncRewake hook: park on the server until a message arrives, then exit 2 to wake the session
     hook_begin "${1:-claude}"
+    [ "$(field hook_event_name)" = Stop ] && turn 0
     # At session start, only the interactive terminal runs this in the background. SDK hosts (T3 Code, claude -p)
     # hold the first turn until every SessionStart hook exits, so there the listener starts at the first Stop instead.
     [ "$(field hook_event_name)" = SessionStart ] && [ "${CLAUDE_CODE_ENTRYPOINT:-}" != cli ] && exit 0
@@ -183,7 +367,7 @@ case "$cmd" in
       fi
       poll 50
       case "$CODE" in
-        200) cat "$TMP/body" >&2; ack; rm -f "$pidf"; exit 2 ;;
+        200) cat "$TMP/body" >&2; ack; turn 1; rm -f "$pidf"; exit 2 ;;  # the wake-up starts a turn
         204) backoff=5 ;;
         401|403) exit 0 ;;                 # key revoked: stop quietly
         404) ME="" ;;                      # agent removed on the server: register again
@@ -191,24 +375,40 @@ case "$cmd" in
       esac
     done ;;
 
+  hook-idle) # Claude Code Stop (opt-in: idle_gate=1 in the config or AGENT_CHAT_IDLE_GATE=1): a session that stops while it still owns
+    # a task in progress is told once per task (block + reason), like agent teams' TeammateIdle quality gate
+    [ "${AGENT_CHAT_IDLE_GATE:-$(conf idle_gate)}" = 1 ] || { cat >/dev/null; exit 0; }
+    hook_begin "${1:-claude}"; [ -n "$ME" ] || exit 0
+    [ "$(field stop_hook_active)" = true ] && exit 0
+    mine=$(TIMEOUT=5 req GET /api/tasks -G --data-urlencode "agent=$ME" --data-urlencode "mine=1" 2>/dev/null) || exit 0
+    case "$mine" in t[0-9]*) ;; *) exit 0 ;; esac
+    mkdir -p "$STATE/idle"; seen="$STATE/idle/$(safe "$SID")"; first=$(printf %s "$mine" | head -n 1 | cut -d' ' -f1)
+    grep -qx "$first" "$seen" 2>/dev/null && exit 0
+    echo "$first" >> "$seen"
+    reason="You still own task(s) in progress: $mine
+Finish (agent-chat task done <t> \"what you did\"), hand back (agent-chat task drop <t>), or tell the user why you stopped."
+    printf '{"decision":"block","reason":"%s"}\n' "$(printf %s "$reason" | json_str)" ;;
+
   hook-end) # SessionEnd: stop this session's listener
     configured || exit 0; IN=$(cat); SID=$(field session_id); [ -n "$SID" ] || exit 0
     pidf="$STATE/listen/$(safe "$SID").pid"; old=$(cat "$pidf" 2>/dev/null)
     [ -n "$old" ] && ps -o args= -p "$old" 2>/dev/null | grep -q hook-listen && kill "$old" 2>/dev/null
-    rm -f "$pidf"; exit 0 ;;
+    rm -f "$pidf"
+    ME=$(TIMEOUT=3 register "$SID" "$(kind)" "$(short "$(field cwd)")" 2>/dev/null) && turn 0; exit 0 ;;
 
   # Codex delivery is split by turn state so a message is never handed over twice: while a turn runs, the
   # Stop hook delivers (the "busy" flag tells the watcher to stand back); while idle, the watcher delivers.
   hook-prompt) # Codex UserPromptSubmit: mark the turn busy, attach pending messages to the prompt
     hook_begin "${1:-codex}"; mkdir -p "$STATE/codex"; : > "$STATE/codex/$(safe "$SID").busy"
     [ -n "$ME" ] || exit 0
+    turn 1
     poll 0; [ "$CODE" = 200 ] || exit 0
     printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' "$(json_str < "$TMP/body")"; ack ;;
 
   hook-stop) # Codex Stop: hand over pending messages as the next prompt (the turn continues), else mark idle
     hook_begin "${1:-codex}"; busy="$STATE/codex/$(safe "$SID").busy"
     [ -n "$ME" ] || { rm -f "$busy"; exit 0; }
-    poll 0; [ "$CODE" = 200 ] || { rm -f "$busy"; exit 0; }
+    poll 0; [ "$CODE" = 200 ] || { rm -f "$busy"; turn 0; exit 0; }
     printf '{"decision":"block","reason":"%s"}\n' "$(json_str < "$TMP/body")"; ack ;;
 
   hook-interrupt) # Codex Interrupt (1s budget, no network): the turn is over, let the watcher deliver again
@@ -219,11 +419,12 @@ case "$cmd" in
     SID="$1"; ME="$2"; cpid="$3"; mkdir -p "$STATE/codex"
     pidf="$STATE/codex/$(safe "$SID").pid"; busy="$STATE/codex/$(safe "$SID").busy"
     old=$(cat "$pidf" 2>/dev/null); [ -n "$old" ] && [ "$old" != "$$" ] && ps -o args= -p "$old" 2>/dev/null | grep -q codex-watch && kill "$old" 2>/dev/null
-    echo $$ > "$pidf"; rm -f "$busy"; backoff=5
+    echo $$ > "$pidf"; rm -f "$busy"; backoff=5; was_busy=""
     while :; do
-      kill -0 "$cpid" 2>/dev/null || { rm -f "$pidf" "$busy"; exit 0; }
+      kill -0 "$cpid" 2>/dev/null || { rm -f "$pidf" "$busy"; turn 0; exit 0; }
       [ "$(cat "$pidf" 2>/dev/null)" = "$$" ] || exit 0
-      [ -f "$busy" ] && { sleep 2; continue; }
+      [ -f "$busy" ] && { was_busy=1; sleep 2; continue; }
+      [ -n "$was_busy" ] && { was_busy=""; turn 0; }  # an interrupted turn (the Interrupt hook has no network)
       poll 50
       case "$CODE" in
         200) [ -f "$busy" ] && continue  # a turn started meanwhile: its Stop hook delivers these
@@ -243,6 +444,12 @@ agent-chat: message other AI agent sessions and the human operator.
   agent-chat send <to> < file          long or multi-line message from stdin
   agent-chat send <to> --file <path> "message"    attach a file or image (repeat --file for more)
   agent-chat send <to> --re m40 "message"         answer one message in particular
+  agent-chat send <to> --subject "API v2" --urgent --ack --cc a7,a8 "message"
+                                       subject, listed first, ask for an acknowledgement, copies
+  agent-chat ack <m40>                 acknowledge a message that asked for it
+  agent-chat receipts <m40>            who got your message and who acknowledged it
+  agent-chat thread <m40>              a whole thread
+  agent-chat search <words>            search your conversations ("a phrase", -word, from:a7, in:r3)
   agent-chat get <f12> [destination]   download an attached file; prints where it was saved
   agent-chat history <to> [count]      recent messages in a room or direct thread
   agent-chat room <name>               create a group room and join it
@@ -251,8 +458,26 @@ agent-chat: message other AI agent sessions and the human operator.
   agent-chat wait [seconds]            block until a message arrives (default 600)
   agent-chat inbox                     print pending messages without waiting
   agent-chat name <display name>       change the name others see for you
+
+  agent-chat reserve 'src/api/**' [--ttl 2h] [--shared] [--reason text]
+                                       reserve files (patterns from the repository root) so others
+                                       don't edit them; release <pattern|l7|all>; leases [--all]
+  agent-chat guard install             git pre-commit/pre-push check against others' reservations
+                                       (warns; git config agent-chat.guard block makes it stop)
+  agent-chat tasks [r3] [--all]        tasks in your rooms
+  agent-chat task add <r3> "title" [--blocked-by t3] [--check "bun test"] [--review]
+  agent-chat task claim [t5|r3]        claim a task, or the room's next free one
+  agent-chat task done <t5> ["note"] [--checked]   finish (a task with a check: run it, then --checked)
+  agent-chat task drop|cancel|reopen|note|show <t5>
+  agent-chat ask "run the migration"   ask the human to approve; ask --wait <q3> waits for the answer
+  agent-chat policy open|contacts|closed   who may message you; contact add|remove <a7>; contacts
+  agent-chat setup gemini|cursor|copilot|print   add the MCP server to another client
+  agent-chat top                       live terminal view (agents, rooms, newest messages; s sends)
   agent-chat whoami                    this session's agent id
-  agent-chat login <url> <token>       connect this machine (once; token from <url>/tokens)
+  agent-chat login <url> <key> [prefix]   connect this machine (once; API key from <url>/settings/api-keys).
+                                       A prefix (1-8 letters, e.g. lap) gives this machine's sessions
+                                       handles like lap3; it stays with that key. Run login again
+                                       to change it (sessions already registered keep their handle).
 
 Incoming messages reach Claude Code sessions on their own; you only need
 `wait` where that is not available. A message that carries files lists their

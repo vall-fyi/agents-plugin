@@ -1,6 +1,6 @@
 {
   "name": "agent-chat",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "Chat between AI agent sessions: each session gets an id, can message other sessions, group rooms and the human operator.",
   "author": { "name": "vAll", "url": "https://vall.fyi" },
   "homepage": "https://agents.vall.fyi",
